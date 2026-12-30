@@ -4,6 +4,7 @@ import {
   FACE_SEMANTICS, FACE_PRESETS, FACE_FADE_SECONDS, BLINK_CLOSE_SECONDS, BLINK_HOLD_SECONDS,
   BLINK_OPEN_SECONDS, faceCells, isFacePreset, presetWeights, weightsFromArkit, channelIndex,
   blendWeights, crossfadeWeights, createBlinkState, stepBlink, withBlink,
+  morphWeightsFromSemantics,
 } from "../tools/web/static/js/fbx-face-weights.js";
 
 assert.equal(FACE_SEMANTICS.length, 12);
@@ -148,5 +149,41 @@ const winking = withBlink(winkWeights, 0.4);
 near(at(winking, "blinkLeft"), 1, "wink keeps existing blink");
 near(at(winking, "blinkRight"), 0.4, "blink overlays other eye");
 near(at(winking, "mouthSmile"), at(winkWeights, "mouthSmile"), "blink keeps mouth");
+
+// ARKit morph targets: every semantic maps onto real shape-key channels.
+const morphNames = [
+  "eyeBlinkLeft", "eyeBlinkRight", "eyeWideLeft", "eyeWideRight", "eyeSquintLeft",
+  "eyeSquintRight", "browInnerUp", "browOuterUpLeft", "browOuterUpRight",
+  "browDownLeft", "browDownRight", "jawOpen", "mouthSmileLeft", "mouthSmileRight",
+  "mouthFrownLeft", "mouthFrownRight", "mouthPucker", "mouthStretchLeft",
+  "mouthStretchRight", "cheekSquintLeft", "cheekSquintRight",
+];
+const zeroMorph = morphWeightsFromSemantics(zero);
+assert.deepEqual(Object.keys(zeroMorph).sort(), [...morphNames].sort());
+assert.ok(Object.values(zeroMorph).every((v) => v === 0));
+const blinkMorph = morphWeightsFromSemantics(presetWeights("blink"));
+near(blinkMorph.eyeBlinkLeft, 1, "blink morph left");
+near(blinkMorph.eyeBlinkRight, 1, "blink morph right");
+near(blinkMorph.mouthSmileLeft, 0, "blink morph keeps mouth neutral");
+const happyMorph = morphWeightsFromSemantics(presetWeights("happy"));
+assert.ok(happyMorph.eyeBlinkLeft > 0.5 && happyMorph.eyeBlinkRight > 0.5, "happy closes both eyes");
+assert.ok(happyMorph.cheekSquintLeft > 0.2 && happyMorph.eyeSquintLeft > 0.2, "happy squints cheeks/eyes");
+assert.ok(happyMorph.mouthSmileLeft > 0.5 && happyMorph.mouthSmileRight > 0.5, "happy smiles");
+const winkMorph = morphWeightsFromSemantics(presetWeights("wink"));
+near(winkMorph.eyeBlinkLeft, 1, "wink closes one eye");
+near(winkMorph.eyeBlinkRight, 0, "wink keeps other eye open");
+const surprisedMorph = morphWeightsFromSemantics(presetWeights("surprised"));
+assert.ok(surprisedMorph.jawOpen > 0.1 && surprisedMorph.browInnerUp > 0.1, "surprised opens jaw + brows");
+assert.ok(surprisedMorph.browOuterUpLeft > 0 && surprisedMorph.eyeWideLeft > 0, "surprised widens eyes");
+const grinMorph = morphWeightsFromSemantics(presetWeights("grin"));
+assert.ok(grinMorph.mouthStretchLeft > 0.1 && grinMorph.mouthStretchRight > 0.1, "grin stretches mouth");
+const sadMorph = morphWeightsFromSemantics(presetWeights("sad"));
+assert.ok(sadMorph.mouthFrownLeft > 0.1 && sadMorph.mouthFrownRight > 0.1, "sad frowns");
+const poutMorph = morphWeightsFromSemantics(presetWeights("pout"));
+assert.ok(poutMorph.mouthPucker > 0.1, "pout puckers");
+// Blend shapes receive a value in [0, 1] even for out-of-range input.
+for (const value of Object.values(morphWeightsFromSemantics(new Float32Array(FACE_SEMANTICS.length).fill(4)))) {
+  assert.ok(value >= 0 && value <= 1);
+}
 
 console.log("FBX_FACE_OK");

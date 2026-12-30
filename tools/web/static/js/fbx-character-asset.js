@@ -581,6 +581,7 @@ export async function loadFbxCharacter(files, selectedFile, { signal, textureUrl
         // A missing or damaged expression atlas must not hide the character.
       }
     }
+    const morphTargets = Object.keys(main.mesh.morphTargetDictionary ?? {});
     const skinWeights = [...new Set(skins.map((mesh) => mesh.geometry))].map((geometry) => geometry.userData.fbxSkinWeights);
     const rigReport = {
       skinMeshes: skins.length,
@@ -598,6 +599,7 @@ export async function loadFbxCharacter(files, selectedFile, { signal, textureUrl
       rest: main.rest,
       textureReport,
       rigReport,
+      morphTargets,
       face: faceOverlay,
       clone() {
         if (disposed) throw new FbxCharacterError("disposed", "The FBX character is no longer available.");

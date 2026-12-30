@@ -192,10 +192,17 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
         const { createPmxPhysics } = await import("./pmx-physics.js");
         signal.throwIfAborted();
         entry.physics = await createPmxPhysics(mesh, rig, asset.rest, { signal });
-      } else if (asset.kind === "fbx" && asset.face) {
-        const { createFbxFacePreview } = await import("./fbx-face-preview.js");
-        signal.throwIfAborted();
-        entry.face = createFbxFacePreview(mesh, asset);
+      } else if (asset.kind === "fbx") {
+        if (asset.morphTargets?.length) {
+          const { createFbxMorphFacePreview } = await import("./fbx-face-morph-preview.js");
+          signal.throwIfAborted();
+          entry.face = createFbxMorphFacePreview(mesh, asset);
+        }
+        if (!entry.face && asset.face) {
+          const { createFbxFacePreview } = await import("./fbx-face-preview.js");
+          signal.throwIfAborted();
+          entry.face = createFbxFacePreview(mesh, asset);
+        }
         entry.face?.setPreset(facePreset);
       }
       return entry;

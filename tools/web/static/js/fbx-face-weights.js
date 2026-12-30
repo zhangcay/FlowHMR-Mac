@@ -225,3 +225,42 @@ export function weightsFromArkit(index, row) {
   set("blush", shape(Math.max(cheekLeft, cheekRight), 0.2, 0.65) * 0.6);
   return weights;
 }
+
+// Convert the 12 overlay semantics into ARKit morph-target weights (0..1).
+// Used by the real shape-key preview; ignore targets the mesh does not carry.
+export function morphWeightsFromSemantics(weights) {
+  const at = (name) => clamp(weights?.[SEMANTIC_INDEX.get(name)]);
+  const blinkLeft = at("blinkLeft");
+  const blinkRight = at("blinkRight");
+  const happyLeft = at("happyEyeLeft");
+  const happyRight = at("happyEyeRight");
+  const browUp = at("browUp");
+  const browDown = at("browDown");
+  const smile = at("mouthSmile");
+  const wide = at("mouthWide");
+  const squintLeft = clamp(Math.max(happyLeft * 0.5, smile * 0.22));
+  const squintRight = clamp(Math.max(happyRight * 0.5, smile * 0.22));
+  return {
+    eyeBlinkLeft: clamp(Math.max(blinkLeft, happyLeft)),
+    eyeBlinkRight: clamp(Math.max(blinkRight, happyRight)),
+    eyeSquintLeft: squintLeft,
+    eyeSquintRight: squintRight,
+    eyeWideLeft: clamp(at("mouthOpen") * 0.18),
+    eyeWideRight: clamp(at("mouthOpen") * 0.18),
+    browInnerUp: clamp(browUp),
+    browOuterUpLeft: clamp(browUp * 0.8),
+    browOuterUpRight: clamp(browUp * 0.8),
+    browDownLeft: browDown,
+    browDownRight: browDown,
+    jawOpen: at("mouthOpen"),
+    mouthSmileLeft: smile,
+    mouthSmileRight: smile,
+    mouthFrownLeft: at("mouthFrown"),
+    mouthFrownRight: at("mouthFrown"),
+    mouthPucker: at("mouthPucker"),
+    mouthStretchLeft: wide,
+    mouthStretchRight: wide,
+    cheekSquintLeft: clamp(Math.max(happyLeft * 0.6, smile * 0.35)),
+    cheekSquintRight: clamp(Math.max(happyRight * 0.6, smile * 0.35)),
+  };
+}
