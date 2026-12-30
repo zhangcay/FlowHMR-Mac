@@ -118,13 +118,18 @@ function palm(points, wrist, index, middle, pinky) {
   return new Quaternion().setFromRotationMatrix(new Matrix4().makeBasis(across, along, across.clone().cross(along)));
 }
 
-function restAlignment(joint, map, source, target) {
+function restAlignment(joint, map, source, target, targetPalm = null) {
   if (joint === 20 || joint === 21) {
     const base = 22 + (joint - 20) * 15;
     const ids = [joint, base, base + 3, base + 6];
-    const a = palm(target, ...ids.map((i) => map[i]));
     const b = palm(source, ...ids);
+    const a = palm(target, ...ids.map((i) => map[i]));
     if (a && b) return b.multiply(a.invert());
+    // Bodies without finger bones cannot build the palm frame from joints.
+    // Their Hand bone's bind frame is already the palm frame (X across from
+    // index to pinky, Y along the fingers, Z out of the palm), so use that
+    // instead of leaving the hand at the source rest orientation.
+    if (b && targetPalm) return b.multiply(targetPalm.clone().invert());
   }
   // Match segment directions for limbs. The spine, neck, and head keep
   // their own bind offsets, which differ from SMPL-H joint centres.
@@ -299,7 +304,7 @@ export function createFbxCharacterRetarget(root, asset, motion, { poseOffsets = 
   };
   for (let j = 0; j < JOINTS; j++) {
     if (map[j] >= 0 && !spine.includes(map[j]) && !neck.includes(map[j])) {
-      attachDriver(map[j], j, j, 0, restAlignment(j, map, source, target));
+      attachDriver(map[j], j, j, 0, restAlignment(j, map, source, target, bindForJoint(j)));
     }
   }
   const sourceSpine = [3, 6, 9];
