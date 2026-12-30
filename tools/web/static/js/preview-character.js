@@ -2,6 +2,7 @@ import { $, el, show } from "./utils.js";
 import { appError, message as m, setText, t } from "./i18n.js";
 import * as api from "./api.js";
 import { readStoredPose, storedPose } from "./pose-offsets.js";
+import { createPmxFacePreview } from "./pmx-face-preview.js";
 
 const kindOf = (name) => /\.(pmx|fbx|vrm)$/i.exec(name)?.[1]?.toLowerCase();
 const emptyLibrary = () => ({ models: [], actors: {}, defaults: {}, presets: {} });
@@ -23,6 +24,7 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
   const refs = new Map(), writes = new Map();
   let remoteRead = null;
   let remotePending = false;
+  let facePreset = "auto";
 
   function currentActor() {
     const actors = getActors();
@@ -126,6 +128,8 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
   }
   function dispose(entry) {
     if (!entry) return;
+    entry.face?.dispose();
+    entry.physics?.dispose();
     entry.asset.releaseClone(entry.mesh);
     release(entry.asset);
   }
@@ -155,6 +159,10 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
       resources = [file];
       options.readTexture = (path) => api.getCharacterTexture(native.ticket, path, signal);
       options.textureUrl = (path) => api.characterResourceUrl(native.ticket, path);
+      if (native.face) {
+        options.face = native.face;
+        options.faceUrl = (path) => api.characterResourceUrl(native.ticket, path);
+      }
     }
     const asset = await load(resources, file, options);
     asset.poseStorageKey = `flowhmr-pose-offsets:${selected.kind}:${file.name}:${file.size}:${asset.name}`;
@@ -177,7 +185,20 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
       mesh.traverse((object) => {
         if (object.isMesh) object.castShadow = object.receiveShadow = true;
       });
-      return { actor, asset, mesh, rig, motion, libraryId: selected.libraryId ?? null, poseOffsets: null };
+      const entry = { actor, asset, mesh, rig, motion, libraryId: selected.libraryId ?? null,
+        poseOffsets: null, physics: null, face: null };
+      if (isPmx) {
+        entry.face = createPmxFacePreview(mesh, asset.rest);
+        const { createPmxPhysics } = await import("./pmx-physics.js");
+        signal.throwIfAborted();
+        entry.physics = await createPmxPhysics(mesh, rig, asset.rest, { signal });
+      } else if (asset.kind === "fbx" && asset.face) {
+        const { createFbxFacePreview } = await import("./fbx-face-preview.js");
+        signal.throwIfAborted();
+        entry.face = createFbxFacePreview(mesh, asset);
+        entry.face?.setPreset(facePreset);
+      }
+      return entry;
     } catch (cause) {
       if (mesh) asset.releaseClone(mesh);
       release(asset);
@@ -502,6 +523,11 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
     open,
     focus,
     editPose,
+    setFacePreset(name) {
+      facePreset = typeof name === "string" && name ? name : "auto";
+      for (const actor of getActors()) actor.character?.face?.setPreset?.(facePreset);
+    },
+    get facePreset() { return facePreset; },
     get focused() { return currentActor(); },
     get active() { return currentActor()?.character?.asset ?? getActors().find((actor) => actor.character)?.character.asset; },
     releaseActors(actors) {

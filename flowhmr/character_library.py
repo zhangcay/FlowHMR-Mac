@@ -10,11 +10,49 @@ from threading import Lock
 from time import sleep
 from uuid import uuid4
 
-from .character_files import MAX_MODEL_BYTES, MAX_TEXTURE_BYTES, MODEL_EXTENSIONS, texture_parts
+from .character_files import MAX_MODEL_BYTES, MAX_TEXTURE_BYTES, MODEL_EXTENSIONS, TEXTURE_EXTENSIONS, texture_parts
 
 _ID = re.compile(r"[0-9a-f]{64}")
 _RETIRED = re.compile(r"\.removed-[0-9a-f]{32}")
+_LAYER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
 _MAX_BUNDLE_BYTES = 1 << 30
+
+
+def _face_spec(value):
+    """Validate the optional 2D expression overlay descriptor in character.json."""
+    if not isinstance(value, dict) or value.get("type") != "overlay2d":
+        raise ValueError("Unsupported face overlay type")
+    atlas = value.get("atlas")
+    parts = texture_parts(atlas)
+    if not parts or Path(atlas).suffix.lower() not in TEXTURE_EXTENSIONS:
+        raise ValueError("Invalid face overlay atlas path")
+    columns, rows = value.get("columns"), value.get("rows")
+    if (type(columns) is not int or type(rows) is not int
+            or not 1 <= columns <= 16 or not 1 <= rows <= 16):
+        raise ValueError("Invalid face overlay grid")
+    cells = columns * rows
+    layers = value.get("layers")
+    if (not isinstance(layers, list) or not 1 <= len(layers) <= cells
+            or any(not isinstance(layer, str) or not _LAYER_NAME.fullmatch(layer) for layer in layers)
+            or len(set(layers)) != len(layers)):
+        raise ValueError("Invalid face overlay layers")
+    skin, mask = value.get("skin"), value.get("mask")
+    if (type(skin) is not int or type(mask) is not int or skin == mask
+            or not 0 <= skin < cells or not 0 <= mask < cells):
+        raise ValueError("Invalid face overlay cells")
+    projection = value.get("projection")
+    if not isinstance(projection, dict) or projection.get("anchor") != "head":
+        raise ValueError("Invalid face overlay projection")
+    center = projection.get("center")
+    span = projection.get("span")
+    if (not isinstance(center, list) or len(center) != 2
+            or any(type(v) not in (int, float) or not isfinite(v) or abs(v) > 2 for v in center)
+            or type(span) not in (int, float) or not isfinite(span) or not 0.01 <= span <= 2):
+        raise ValueError("Invalid face overlay projection")
+    return {"type": "overlay2d", "atlas": "/".join(parts), "columns": columns, "rows": rows,
+            "layers": layers, "skin": skin, "mask": mask,
+            "projection": {"anchor": "head", "center": [float(center[0]), float(center[1])],
+                           "span": float(span)}}
 
 
 def _read_json(path):
@@ -77,22 +115,44 @@ class CharacterLibrary:
         if not file.is_file() or file.resolve() != canonical / "files" / filename:
             return None
         name = record.get("name")
-        return {"id": identifier, "filename": filename, "name": name if isinstance(name, str) and name else filename,
-                "kind": file.suffix[1:].lower()}, file
+        entry = {"id": identifier, "filename": filename, "name": name if isinstance(name, str) and name else filename,
+                 "kind": file.suffix[1:].lower()}
+        try:
+            face = _face_spec(record.get("face")) if "face" in record else None
+        except ValueError:
+            face = None
+        if face is not None:
+            atlas = directory.joinpath("files", *texture_parts(face["atlas"]))
+            try:
+                resolved = atlas.resolve(strict=True)
+            except OSError:
+                resolved = None
+            if (resolved == canonical.joinpath("files", *texture_parts(face["atlas"]))
+                    and resolved.is_file() and 0 < resolved.stat().st_size <= MAX_TEXTURE_BYTES):
+                entry["face"] = face
+        return entry, file
 
     def open(self, identifier, selections):
         with self._lock:
             entry = self._entry(identifier)
             if entry is None:
                 raise FileNotFoundError("Character is not in the library")
-            return selections.register(str(entry[1].resolve()))
+            choice = selections.register(str(entry[1].resolve()))
+            if "face" in entry[0]:
+                choice["face"] = entry[0]["face"]
+            return choice
 
-    def save(self, selections, ticket, name):
+    def save(self, selections, ticket, name, face=None):
         model, textures = selections.bundle(ticket)
         if texture_parts(model.name) != (model.name,):
             raise ValueError("Invalid character filename")
         label = " ".join(name.split())[:200] if isinstance(name, str) else ""
         record = {"filename": model.name, "name": label or model.stem}
+        if face is not None:
+            face = _face_spec(face)
+            if not any(relative == face["atlas"] for relative, _ in textures):
+                raise ValueError("Face overlay atlas is missing from the character bundle")
+            record["face"] = face
         self.root.mkdir(parents=True, exist_ok=True)
         digest = sha256()
         total = 0

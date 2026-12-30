@@ -7,6 +7,7 @@ import { appError, message as m, setAttr, setText, t } from "./i18n.js";
 import * as api from "./api.js";
 import { initPreviewCharacter } from "./preview-character.js";
 import { initPoseEditor } from "./pose-editor.js";
+import { PHYSICS_STORAGE_KEY, physicsPreferred } from "./pmx-physics.js";
 
 const BODY_STORAGE = "flowhmr-body-variant";
 const MOUSE_MODE_STORAGE = "flowhmr-mouse-mode";
@@ -67,7 +68,7 @@ export function initViewer(preview) {
   renderer.shadowMap.autoUpdate = false;
   container.appendChild(renderer.domElement);
   const fromHalf = halfFloatTable();
-  let renderRequest = 0, dirty = false, loadController = null;
+  let renderRequest = 0, dirty = false, loadController = null, faceController = null;
   let bodyController = null;
   function invalidate() {
     dirty = true;
@@ -194,9 +195,33 @@ export function initViewer(preview) {
   let showSkin = savedSkin === null ? localStorage.getItem("flowhmr-skeleton-only") !== "on" : savedSkin === "on";
   skeletonToggle.checked = showSkeletonOverlay;
   coneToggle.checked = localStorage.getItem("flowhmr-bone-cones") === "on";
+  const physicsToggle = $("optPhysics");
+  physicsToggle.checked = physicsPreferred();
+  const facePreset = $("optFacePreset"), facePresetLabel = $("facePresetLabel");
+  const FACE_PRESET_KEY = "flowhmr-face-preset";
+  const savedFacePreset = localStorage.getItem(FACE_PRESET_KEY);
+  if (savedFacePreset && Array.from(facePreset.options).some((option) => option.value === savedFacePreset)) {
+    facePreset.value = savedFacePreset;
+  }
+  function syncFaceTools() {
+    const supported = actors.some((actor) => actor.character?.face?.supportsPresets);
+    show(facePresetLabel, supported);
+    if (supported) facePreset.value = character.facePreset;
+  }
+  function applyFacePreset(name) {
+    character.setFacePreset(name);
+    facePreset.value = character.facePreset;
+    for (const actor of actors) drawActorFrame(actor, state.frame);
+    renderer.shadowMap.needsUpdate = true;
+    invalidate();
+  }
+  facePreset.onchange = () => {
+    try { localStorage.setItem(FACE_PRESET_KEY, facePreset.value); } catch { /* private mode */ }
+    applyFacePreset(facePreset.value);
+  };
   const state = {
-    jobId: null, meta: null, scene: null, bodyVariant: "neutral", frame: 0, playing: false, speed: 1, lastT: 0, acc: 0,
-    prevRoot: new THREE.Vector3(),
+    jobId: null, meta: null, scene: null, facePayload: null, bodyVariant: "neutral", frame: 0, playing: false, speed: 1,
+    lastT: 0, acc: 0, prevRoot: new THREE.Vector3(),
   };
   const poseMenu = $("characterPoseMenu");
   const poseEditor = initPoseEditor((entry, settings) => {
@@ -209,9 +234,11 @@ export function initViewer(preview) {
   const character = initPreviewCharacter(() => actors, () => {
     poseEditor.setActors(actors, character.focused?.id);
     syncSkeletonDisplay();
+    syncFaceTools();
     if (state.meta && state.frame >= 0) updateFrameRoot(state.frame);
     labelBody();
   }, (error) => setText($("viewportObject"), error));
+  character.setFacePreset(facePreset.value);
 
   function updateOrthographic() {
     const halfHeight = camera.position.distanceTo(controls.target) * Math.tan(THREE.MathUtils.degToRad(perspective.fov / 2));
@@ -554,6 +581,13 @@ export function initViewer(preview) {
     localStorage.setItem("flowhmr-bone-cones", coneToggle.checked ? "on" : "off");
     syncSkeletonDisplay();
   });
+  physicsToggle.addEventListener("change", () => {
+    try { localStorage.setItem(PHYSICS_STORAGE_KEY, physicsToggle.checked ? "on" : "off"); } catch { /* private mode */ }
+    for (const actor of actors) actor.character?.physics?.setEnabled(physicsToggle.checked);
+    for (const actor of actors) drawActorFrame(actor, state.frame);
+    renderer.shadowMap.needsUpdate = true;
+    invalidate();
+  });
   skinToggle.addEventListener("change", () => {
     showSkin = skinToggle.checked;
     localStorage.setItem("flowhmr-skin", showSkin ? "on" : "off");
@@ -562,6 +596,15 @@ export function initViewer(preview) {
 
   const sourceStart = (meta) => meta.track_start ?? 0;
   const actorFrame = (actor, frame) => sourceStart(state.meta) + frame - sourceStart(actor.meta);
+
+  function applyActorPose(actor, frame) {
+    const { rig, face } = actor.character;
+    rig.apply(frame);
+    if (!face) return;
+    face.setSource(state.facePayload, state.scene ? actor.number : null,
+      sourceStart(actor.meta), actor.meta.num_frames, !!state.scene);
+    face.apply(frame);
+  }
 
   function frameRoot(f) {
     const root = new THREE.Vector3();
@@ -586,7 +629,7 @@ export function initViewer(preview) {
     group.visible = globalFrame >= 0 && f >= 0 && f < meta.num_frames;
     if (!group.visible) return;
     if (actor.character) {
-      if (actor.character.mesh.visible || (poseMenu.open && actor.skeleton?.group.visible)) actor.character.rig.apply(f);
+      if (actor.character.mesh.visible || (poseMenu.open && actor.skeleton?.group.visible)) applyActorPose(actor, f);
       drawSkeletonFrame(actor, f);
       return;
     }
@@ -693,6 +736,13 @@ export function initViewer(preview) {
   const videoFrame = () => clock.frameAt(video.currentTime, state.meta.fps) - (state.meta.track_start || 0);
   function playVideo() {
     if (!video.paused || media.play) return;
+    if (!clock.originKnown && video.readyState >= 1) {
+      // WebKit never fires requestVideoFrameCallback while a video is paused, so its
+      // first-frame origin is unknown until playback begins. Start from the first
+      // frame once; flowhmr:clockready then aligns the video to state.frame.
+      video.currentTime = 0;
+      resetMediaWatch();
+    }
     const pending = media.play = video.play();
     pending.catch(() => {}).finally(() => { if (media.play === pending) media.play = null; });
   }
@@ -738,7 +788,18 @@ export function initViewer(preview) {
     media.play = null;
     if (!detail.retry) resetMediaSync(); else resetMediaWatch();
   });
-  video.addEventListener("flowhmr:clockready", () => syncVideo(true));
+  video.addEventListener("flowhmr:clockready", () => {
+    // The first-frame timestamp is known now (at load in Chromium, or right after
+    // playback starts in WebKit). Follow the video's presented frame instead of
+    // seeking backwards when playback already started on the provisional clock.
+    resetMediaWatch();
+    if (!mediaEnabled() || media.fallback || video.readyState < 1) return;
+    if (state.playing && clock.ready) {
+      const next = videoFrame();
+      if (next >= 0 && next < state.meta.num_frames) setFrame(next);
+    }
+    syncVideo(false);
+  });
   // Browsers without requestVideoFrameCallback use the zero-origin clock.
   video.addEventListener("loadedmetadata", () => syncVideo(true));
   video.addEventListener("play", () => {
@@ -985,6 +1046,24 @@ export function initViewer(preview) {
     }
   });
 
+  // Fetch the tracked ARKit payload once per job; PMX actors map it lazily on draw.
+  async function loadFace(jobId, hasFace) {
+    if (!hasFace || !jobId) return;
+    const controller = faceController = new AbortController();
+    try {
+      const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/face.json`, { signal: controller.signal });
+      if (!response.ok) return;
+      const payload = await response.json();
+      if (controller.signal.aborted || faceController !== controller || state.jobId !== jobId) return;
+      state.facePayload = payload;
+      for (const actor of actors) drawActorFrame(actor, state.frame);
+      renderer.shadowMap.needsUpdate = true;
+      invalidate();
+    } catch { /* Face data is optional; keep the neutral preview on any failure. */ } finally {
+      if (faceController === controller) faceController = null;
+    }
+  }
+
   return {
     controlPlayback(command) {
       if (!state.meta || state.frame < 0) return { error: 'No motion is loaded in this viewer.' };
@@ -1027,7 +1106,7 @@ export function initViewer(preview) {
           if (actor.character && active) {
             const { asset, mesh, rig } = actor.character;
             // A hidden character is not normally advanced during rendering.
-            if (!mesh.visible && !(poseMenu.open && actor.skeleton?.group.visible)) rig.apply(frame);
+            if (!mesh.visible && !(poseMenu.open && actor.skeleton?.group.visible)) applyActorPose(actor, frame);
             const bones = asset.kind === 'pmx' ? mesh.skeleton.bones : asset.getRig(mesh).bones;
             actor.group.updateWorldMatrix(true, true);
             target = { kind: asset.kind, character_id: actor.character.libraryId, visible: mesh.visible,
@@ -1059,6 +1138,7 @@ export function initViewer(preview) {
           targets.some((actor) => actor.character?.asset.kind !== "pmx")) return [];
       return targets.map((actor) => ({
         person: actor.number,
+        scene: !!state.scene,
         start: state.scene ? sourceStart(actor.meta) : 0,
         sceneEnd: state.scene ? sourceStart(state.meta) + state.meta.num_frames - 1 : null,
         fps: actor.meta.fps,
@@ -1089,8 +1169,10 @@ export function initViewer(preview) {
         video.currentTime = Math.min(video.duration, clock.timeOf(frame + 0.5));
       }
     },
-    async load(jobId, groupScene = null) {
+    async load(jobId, groupScene = null, hasFace = false) {
       loadController?.abort();
+      faceController?.abort();
+      faceController = null;
       bodyController?.abort();
       bodyController = null;
       bodySelect.disabled = true;
@@ -1119,6 +1201,7 @@ export function initViewer(preview) {
       state.jobId = jobId;
       state.meta = meta;
       state.scene = groupScene;
+      state.facePayload = null;
       state.frame = -1;
       state.acc = 0;
       state.lastT = 0;
@@ -1147,6 +1230,7 @@ export function initViewer(preview) {
       setFrame(0);
       frameDefaultView();
       setPlaying(false);
+      void loadFace(jobId, hasFace);
       void character.showForJob();
       void Promise.all(inspections).then((results) => {
         if (!load.signal.aborted && state.jobId === jobId) results.forEach((info, i) => setInspection(actors[i], info));
@@ -1157,10 +1241,12 @@ export function initViewer(preview) {
     clear() {
       loadController?.abort();
       loadController = null;
+      faceController?.abort();
+      faceController = null;
       bodyController?.abort();
       bodyController = null;
       bodySelect.disabled = false;
-      state.jobId = null; state.meta = null; state.scene = null;
+      state.jobId = null; state.meta = null; state.scene = null; state.facePayload = null;
       removeActors();
       syncSkeletonDisplay();
       estimatedGround = null;

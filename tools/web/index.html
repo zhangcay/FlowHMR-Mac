@@ -91,8 +91,9 @@
       </div>
       <p class="error hidden" id="uploadError"></p>
       <div class="preview-stage hidden" id="previewBox">
-        <video id="previewVideo" playsinline preload="auto" tabindex="0" aria-label="原视频预览" data-i18n-label="source.preview"></video>
+        <video id="previewVideo" playsinline preload="auto" muted tabindex="0" aria-label="原视频预览" data-i18n-label="source.preview"></video>
         <canvas id="previewCanvas"></canvas>
+        <button type="button" class="preview-face-toggle hidden" id="optFaceOverlay" aria-pressed="true" data-i18n-title="face.overlay_hint" title="显示或隐藏面部表情叠加层" data-i18n="face.overlay">表情叠加</button>
       </div>
       <p class="card-help hidden" id="previewIssue" role="status"></p>
     </section>
@@ -201,6 +202,21 @@
           <span class="setting-help" id="hamerSamplingHint" data-i18n="hamer.stride_hint">间隔帧用插值补齐；间隔越大，越容易漏掉快速手势。</span>
         </label>
         <hr class="property-divider">
+        <div class="setting-row" title="在 CPU 上用 MediaPipe Face Landmarker 逐帧跟踪人物框内的面部，输出 ARKit 52 表情权重与 478 点关键点（含平滑与缺失保持）。不影响身体动作。" data-i18n-title="face.tooltip">
+          <div>
+            <div class="setting-label" data-i18n="face.title">表情捕捉</div>
+            <div class="setting-help" id="faceHint" data-i18n="face.hint">ARKit 52 表情 · CPU 运行</div>
+          </div>
+          <button type="button" class="toggle" id="optFace" role="switch" aria-label="表情捕捉" aria-checked="false" aria-describedby="faceHint" data-i18n-label="face.title"><span class="toggle-knob"></span></button>
+        </div>
+        <div class="face-options hidden" id="faceOptions">
+          <label class="check-row"><input type="checkbox" id="optFaceSensitive"> <span data-i18n="face.sensitive">灵敏检测（小脸 / 侧脸）</span></label>
+          <label class="check-row"><input type="checkbox" id="optFaceJaw"> <span data-i18n="face.jaw_from_lips">用唇间距补强下颌张开</span></label>
+          <label class="check-row"><input type="checkbox" id="optFaceSteady"> <span data-i18n="face.steady_blinks">稳态眨眼（清理单眼误判）</span></label>
+          <span class="setting-help" data-i18n="face.options_hint">默认即为推荐值；难检出的画面再逐项开启。</span>
+          <span class="setting-help" id="faceOutputHint" data-i18n="face.output_hint">表情用于 2D 叠加、导出（CSV / JSON / VRM / PMX VMD 形态键），并在 3D 预览中实时驱动 PMX 模型的表情形态键与视线。</span>
+        </div>
+        <hr class="property-divider">
         <div class="setting-row">
           <div>
             <div class="setting-label" data-i18n="correction.title">接触修正</div>
@@ -285,8 +301,8 @@
           </div>
           <select class="input setting-select" id="optSamBackbone"
                   data-i18n-label="sam.backbone" aria-describedby="samBackboneHint">
-            <option value="torch" data-i18n="sam.backbone_torch">PyTorch（默认）</option>
-            <option value="mlx" data-i18n="sam.backbone_mlx">MLX（macOS）</option>
+            <option value="torch" data-i18n="sam.backbone_torch">PyTorch</option>
+            <option value="mlx" data-i18n="sam.backbone_mlx" selected>MLX（macOS）</option>
           </select>
         </div>
       </div>
@@ -319,6 +335,7 @@
       <p class="setting-help hidden" id="jobCamera"></p>
       <p class="setting-help hidden" id="jobSamBatch"></p>
       <p class="setting-help hidden" id="jobHamer"></p>
+      <p class="setting-help hidden" id="jobFace"></p>
       <p class="setting-help hidden" id="jobCorrection"></p>
       <p class="error hidden" id="jobError"></p>
       <button type="button" class="btn-primary block rerun-btn hidden" id="btnAlignScene" data-i18n="progress.align">对齐场景</button>
@@ -448,9 +465,23 @@
         <label title="在模型表面叠加 SMPL-H 骨架和关节" id="skeletonOverlayLabel" data-i18n-title="view.skeleton_hint"><input type="checkbox" id="optSkeleton" checked disabled> <span data-i18n="view.skeleton">骨架</span></label>
         <label title="用 Blender 风格的八面体显示骨骼" data-i18n-title="view.cones_hint"><input type="checkbox" id="optBoneCones" disabled> <span data-i18n="view.cones">锥体骨骼</span></label>
         <label title="勾选显示人物表面，取消勾选只显示骨架" data-i18n-title="view.skin_hint"><input type="checkbox" id="optSkin" checked disabled> <span data-i18n="view.skin">蒙皮</span></label>
+        <label title="使用 PMX 自带的刚体和关节物理驱动头发、裙摆与披风（仅预览）" data-i18n-title="view.physics_hint"><input type="checkbox" id="optPhysics" checked> <span data-i18n="view.physics">物理</span></label>
+        <label id="facePresetLabel" class="hidden" title="选择预设表情手动试看；自动模式优先使用视频跟踪的眨眼、口型和眉眼数据" data-i18n-title="view.face_hint"><span data-i18n="view.face">表情</span><select id="optFacePreset" class="face-preset" data-i18n-label="view.face">
+          <option value="auto" data-i18n="view.face_auto">自动（视频跟踪）</option>
+          <option value="neutral" data-i18n="view.face_neutral">中性</option>
+          <option value="smile" data-i18n="view.face_smile">微笑</option>
+          <option value="happy" data-i18n="view.face_happy">开心</option>
+          <option value="blink" data-i18n="view.face_blink">眨眼</option>
+          <option value="wink" data-i18n="view.face_wink">单眼眨眼</option>
+          <option value="surprised" data-i18n="view.face_surprised">惊讶</option>
+          <option value="sad" data-i18n="view.face_sad">难过</option>
+          <option value="angry" data-i18n="view.face_angry">生气</option>
+          <option value="pout" data-i18n="view.face_pout">嘟嘴</option>
+          <option value="grin" data-i18n="view.face_grin">咧嘴笑</option>
+        </select></label>
         <label><input type="checkbox" id="optFollow" checked> <span data-i18n="view.follow">跟随</span></label>
         <label><input type="checkbox" id="optSync" checked> <span data-i18n="view.sync">同步视频</span></label>
-        <label><input type="checkbox" id="optAudio" checked> <span data-i18n="view.audio">原声</span></label>
+        <label><input type="checkbox" id="optAudio"> <span data-i18n="view.audio">原声</span></label>
       </div>
     </div>
   </section>
@@ -653,6 +684,10 @@
         <option value="maya_adv">Maya AdvancedSkeleton FBX</option>
         <option value="vmd">MMD VMD</option>
         <option value="vrma">VRM Animation (.vrma)</option>
+        <option value="face_csv" data-i18n="export.face_csv">面部表情 · Live Link CSV</option>
+        <option value="face_json" data-i18n="export.face_json">面部表情 · JSON（含关键点）</option>
+        <option value="face_txt" data-i18n="export.face_txt">面部表情 · TXT（Unreal / Blender 导入）</option>
+        <option value="face_vrm" data-i18n="export.face_vrm">面部表情 · VRM 表情权重 JSON</option>
       </select>
     </label>
     <p class="setting-help export-format-hint" id="motionExportHint"></p>
@@ -662,6 +697,8 @@
         <option value="generic" data-i18n="export.vmd_generic">通用骨架</option>
       </select>
       <button type="button" class="btn-secondary small" id="vmdChooseCharacter" data-i18n="export.vmd_choose">选择 PMX 角色…</button>
+      <label class="check-row" id="vmdFaceRow"><input type="checkbox" id="vmdFace" checked> <span data-i18n="export.vmd_face">同时写入表情 / 口型形态键（VMD 表情轨）</span></label>
+      <p class="setting-help" id="vmdFaceHint"></p>
     </div>
     <fieldset class="fbx-export-people hidden" id="fbxPeople">
       <legend id="exportPeopleLabel" data-i18n="export.select_people">选择人物</legend>

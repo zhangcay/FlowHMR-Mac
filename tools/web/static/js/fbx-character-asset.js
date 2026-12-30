@@ -1,4 +1,4 @@
-import { Box3, Group, Matrix4, Quaternion, Texture, Vector3 } from "three";
+import { Box3, Group, Matrix4, NoColorSpace, Quaternion, Texture, Vector3 } from "three";
 import { FBXLoader } from "../vendor/three/fbx/loaders/FBXLoader.js";
 import { TGALoader } from "../vendor/three/mmd/loaders/TGALoader.js";
 import { cloneSkinnedHierarchy } from "./character-skeleton.js";
@@ -431,7 +431,7 @@ function cloneActor(source, primary, others) {
  * keeps the FBX bind pose. Clones own their bones and skeletons, and share the
  * asset's original geometry, materials and textures.
  */
-export async function loadFbxCharacter(files, selectedFile, { signal, textureUrl } = {}) {
+export async function loadFbxCharacter(files, selectedFile, { signal, textureUrl, face, faceUrl } = {}) {
   abortIfNeeded(signal);
   const entries = Array.from(files ?? []);
   const entry = fileEntry(selectedFile);
@@ -555,6 +555,32 @@ export async function loadFbxCharacter(files, selectedFile, { signal, textureUrl
     for (const { texture } of textureBindings(materials)) textures.add(texture);
     const textureReport = await loadTextures(bindings, requests, localFiles(entries, entry), images, signal, textureUrl);
     requests.clear();
+    let faceOverlay = null;
+    if (face?.type === "overlay2d" && typeof faceUrl === "function") {
+      try {
+        const url = faceUrl(face.atlas);
+        if (typeof url === "string") {
+          const response = await fetch(url, { credentials: "same-origin", redirect: "error", signal });
+          if (response.ok) {
+            const decoded = await decodeImage(await response.blob(), face.atlas, signal);
+            abortIfNeeded(signal);
+            const texture = new Texture();
+            texture.image = decoded.image;
+            texture.flipY = decoded.flipY;
+            // The overlay shader blends display-referred atlas colors directly
+            // over the already-encoded base pass (no linear/sRGB round trip).
+            texture.colorSpace = NoColorSpace;
+            texture.needsUpdate = true;
+            textures.add(texture);
+            if (typeof decoded.image.close === "function") images.add(decoded.image);
+            faceOverlay = { ...face, texture };
+          }
+        }
+      } catch (cause) {
+        if (cause?.name === "AbortError") throw cause;
+        // A missing or damaged expression atlas must not hide the character.
+      }
+    }
     const skinWeights = [...new Set(skins.map((mesh) => mesh.geometry))].map((geometry) => geometry.userData.fbxSkinWeights);
     const rigReport = {
       skinMeshes: skins.length,
@@ -572,6 +598,7 @@ export async function loadFbxCharacter(files, selectedFile, { signal, textureUrl
       rest: main.rest,
       textureReport,
       rigReport,
+      face: faceOverlay,
       clone() {
         if (disposed) throw new FbxCharacterError("disposed", "The FBX character is no longer available.");
         const clone = cloneActor(template, main, additional);
