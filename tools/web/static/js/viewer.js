@@ -940,6 +940,13 @@ export function initViewer(preview) {
         }
       }
     }
+    let faceAnimated = false;
+    for (const actor of actors) {
+      const face = actor.character?.face;
+      if (!face?.tick) continue;
+      if (face.tick(dt)) dirty = true;
+      if (face.animating) faceAnimated = true;
+    }
     const zooming = applyZoom();
     const orbiting = controls.update();
     if (dirty) {
@@ -949,7 +956,7 @@ export function initViewer(preview) {
       scene.fog.far = d + 30;
       renderer.render(scene, camera);
     }
-    if (state.playing || zooming || orbiting) {
+    if (state.playing || zooming || orbiting || faceAnimated) {
       if (!renderRequest) renderRequest = requestAnimationFrame(tick);
     } else state.lastT = 0;
   }

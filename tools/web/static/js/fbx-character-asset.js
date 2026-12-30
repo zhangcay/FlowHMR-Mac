@@ -567,8 +567,8 @@ export async function loadFbxCharacter(files, selectedFile, { signal, textureUrl
             const texture = new Texture();
             texture.image = decoded.image;
             texture.flipY = decoded.flipY;
-            // The overlay shader blends display-referred atlas colors directly
-            // over the already-encoded base pass (no linear/sRGB round trip).
+            // The face shader converts atlas sRGB values to linear manually
+            // while preserving the material's HDR diffuse tint.
             texture.colorSpace = NoColorSpace;
             texture.needsUpdate = true;
             textures.add(texture);

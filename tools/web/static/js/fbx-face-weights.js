@@ -1,6 +1,7 @@
-// Pure mapping for the 2D FBX expression overlay (no Three.js dependency so
-// Node smoke tests can import it like pmx-face.js).  The 12 semantics match
-// the face atlas layers produced by character_v2/scripts/make_face_expressions.py.
+// Pure mapping and timing for the 2D FBX expression overlay (no Three.js
+// dependency so Node smoke tests can import it like pmx-face.js).  The 12
+// semantics match the face atlas layers produced by
+// character_v2/scripts/make_face_expressions.py.
 export const FACE_SEMANTICS = Object.freeze([
   "blush", "browUp", "browDown", "blinkLeft", "blinkRight",
   "happyEyeLeft", "happyEyeRight",
@@ -9,21 +10,51 @@ export const FACE_SEMANTICS = Object.freeze([
 
 const SEMANTIC_INDEX = new Map(FACE_SEMANTICS.map((name, index) => [name, index]));
 const clamp = (value) => (Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0);
+const smooth = (t) => t * t * (3 - 2 * t);
+
+// Timing constants ported from openagi/Lumen3D (blink close 0.09s / hold
+// 0.05s / open 0.14s, random wait 2.2-5.2s, 18% chance of a double blink
+// 0.3s later, 0.4s crossfade between performance styles).
+export const FACE_FADE_SECONDS = 0.4;
+export const BLINK_CLOSE_SECONDS = 0.09;
+export const BLINK_HOLD_SECONDS = 0.05;
+export const BLINK_OPEN_SECONDS = 0.14;
+export const BLINK_PHASE_SECONDS = BLINK_CLOSE_SECONDS + BLINK_HOLD_SECONDS + BLINK_OPEN_SECONDS;
+export const BLINK_INTERVAL_MIN = 2.2;
+export const BLINK_INTERVAL_MAX = 5.2;
+export const BLINK_INITIAL_MIN = 1.4;
+export const BLINK_INITIAL_MAX = 3.4;
+export const BLINK_DOUBLE_CHANCE = 0.18;
+export const BLINK_DOUBLE_DELAY = 0.3;
 
 // Manual preview poses.  "auto" follows the tracked ARKit payload instead;
 // selecting any other preset overrides tracking until "auto" is chosen again.
+// Like openagi's EXPR list, every expression is a multi-key combination (mouth
+// + eye + brow + blush) rather than a single switch.
 const PRESET_DEFS = {
   auto: {},
   neutral: {},
-  smile: { mouthSmile: 1 },
-  happy: { mouthSmile: 0.85, happyEyeLeft: 1, happyEyeRight: 1, blush: 0.55 },
+  smile: {
+    mouthSmile: 0.78, happyEyeLeft: 0.65, happyEyeRight: 0.65,
+    browUp: 0.3, blush: 0.35,
+  },
+  happy: {
+    mouthSmile: 0.9, happyEyeLeft: 1, happyEyeRight: 1,
+    browUp: 0.3, blush: 0.7,
+  },
   blink: { blinkLeft: 1, blinkRight: 1 },
-  wink: { blinkLeft: 1, mouthSmile: 0.45 },
-  surprised: { mouthOpen: 1, browUp: 0.9 },
-  sad: { mouthFrown: 1, browUp: 0.55 },
-  angry: { browDown: 1, mouthFrown: 0.65 },
-  pout: { mouthPucker: 1, blush: 0.4 },
-  grin: { mouthWide: 1, mouthOpen: 0.35, happyEyeLeft: 0.85, happyEyeRight: 0.85, blush: 0.5 },
+  wink: {
+    blinkLeft: 1, mouthSmile: 0.55, happyEyeRight: 0.45,
+    browUp: 0.2, blush: 0.3,
+  },
+  surprised: { mouthOpen: 0.85, browUp: 0.9, blush: 0.15 },
+  sad: { mouthFrown: 0.85, browUp: 0.55, blush: 0.15 },
+  angry: { browDown: 0.95, mouthFrown: 0.75, blush: 0.25 },
+  pout: { mouthPucker: 0.9, mouthFrown: 0.2, browUp: 0.3, blush: 0.45 },
+  grin: {
+    mouthWide: 0.95, happyEyeLeft: 0.95, happyEyeRight: 0.95,
+    browUp: 0.25, blush: 0.6,
+  },
 };
 
 export const FACE_PRESETS = Object.freeze(Object.keys(PRESET_DEFS));
@@ -54,6 +85,99 @@ export function channelIndex(channels) {
   const index = new Map();
   if (Array.isArray(channels)) channels.forEach((name, i) => index.set(String(name).toLowerCase(), i));
   return index;
+}
+
+// ------------------------------------------------------------------ timing
+
+/** Smoothstep crossfade between two weight vectors (t is 0..1 over 0.4s). */
+export function blendWeights(from, to, t) {
+  const e = smooth(clamp(t));
+  const out = new Float32Array(FACE_SEMANTICS.length);
+  for (let i = 0; i < out.length; i++) {
+    const a = Number.isFinite(from?.[i]) ? clamp(from[i]) : 0;
+    const b = Number.isFinite(to?.[i]) ? clamp(to[i]) : 0;
+    out[i] = a + (b - a) * e;
+  }
+  return out;
+}
+
+/** Crossfade helper taking elapsed seconds and optional duration. */
+export function crossfadeWeights(from, to, elapsed, duration = FACE_FADE_SECONDS) {
+  const span = Number.isFinite(duration) && duration > 0 ? duration : FACE_FADE_SECONDS;
+  return blendWeights(from, to, (Number.isFinite(elapsed) ? elapsed : 0) / span);
+}
+
+function randomBetween(random, lo, hi) {
+  const value = (typeof random === "function" ? random() : Math.random());
+  return lo + clamp(value) * (hi - lo);
+}
+
+/** Fresh procedural blink state (same initial delay as openagi's liveState). */
+export function createBlinkState(random = Math.random) {
+  return { t: 0, next: randomBetween(random, BLINK_INITIAL_MIN, BLINK_INITIAL_MAX), phase: 0, value: 0 };
+}
+
+/**
+ * Advance the blink clock by dt seconds and return the current eye-closure
+ * weight (0 open .. 1 closed).  Mirrors openagi/Lumen3D tickLive:
+ * close 0.09s -> hold 0.05s -> open 0.14s, then wait 2.2-5.2s (or 0.3s with
+ * 18% probability for a double blink).  Disabling releases any half-closed lid.
+ */
+export function stepBlink(state, dt, random = Math.random, enabled = true) {
+  const step = Number.isFinite(dt) ? Math.max(0, dt) : 0;
+  if (!enabled) {
+    const wasActive = state.value > 0 || state.phase > 0;
+    state.value = 0;
+    state.phase = 0;
+    state.t = 0;
+    if (wasActive) state.next = randomBetween(random, BLINK_INITIAL_MIN, BLINK_INITIAL_MAX);
+    return 0;
+  }
+  state.t += step;
+  if (state.t < state.next) {
+    if (state.value > 0) state.value = 0;
+    return 0;
+  }
+  state.phase += step;
+  const ph = state.phase;
+  let value;
+  if (ph < BLINK_CLOSE_SECONDS) value = ph / BLINK_CLOSE_SECONDS;
+  else if (ph < BLINK_CLOSE_SECONDS + BLINK_HOLD_SECONDS) value = 1;
+  else if (ph < BLINK_PHASE_SECONDS) {
+    value = 1 - (ph - BLINK_CLOSE_SECONDS - BLINK_HOLD_SECONDS) / BLINK_OPEN_SECONDS;
+  } else {
+    state.phase = 0;
+    state.t = 0;
+    value = 0;
+    const roll = typeof random === "function" ? random() : Math.random();
+    state.next = roll < BLINK_DOUBLE_CHANCE
+      ? BLINK_DOUBLE_DELAY
+      : randomBetween(random, BLINK_INTERVAL_MIN, BLINK_INTERVAL_MAX);
+  }
+  state.value = clamp(value);
+  return state.value;
+}
+
+/**
+ * Overlay the procedural blink on an expression weight vector.  Existing
+ * tracked/wink blink is kept with max(); happy-eye arcs fade out while the
+ * lids are closing so the two closed-eye artworks never stack visibly.
+ */
+export function withBlink(weights, close = 0) {
+  const out = new Float32Array(FACE_SEMANTICS.length);
+  for (let i = 0; i < out.length; i++) out[i] = Number.isFinite(weights?.[i]) ? clamp(weights[i]) : 0;
+  const c = clamp(close);
+  if (c > 0) {
+    const left = SEMANTIC_INDEX.get("blinkLeft");
+    const right = SEMANTIC_INDEX.get("blinkRight");
+    const happyLeft = SEMANTIC_INDEX.get("happyEyeLeft");
+    const happyRight = SEMANTIC_INDEX.get("happyEyeRight");
+    out[left] = Math.max(out[left], c);
+    out[right] = Math.max(out[right], c);
+    out[happyLeft] *= 1 - c;
+    out[happyRight] *= 1 - c;
+  }
+  return out;
 }
 
 // MediaPipe reports small non-zero values for a neutral face and intermediate

@@ -1,90 +1,122 @@
-// 2D expression overlay for skinned FBX characters.  The character asset owns
-// the atlas texture; every cloned preview gets a transparent SkinnedMesh that
-// shares the main mesh geometry/skeleton and samples the atlas through the
-// front-projected face-space mapping from character.json.face.
-import { Matrix4, ShaderMaterial, SkinnedMesh, Vector2, Vector3 } from "three";
+// 2D expression injection for skinned FBX characters.  The character asset owns
+// the atlas texture and face-space projection; every cloned preview gets a
+// private copy of the main material whose fragment shader blends the face
+// expression atlas into the diffuse map before lighting.  That keeps the
+// character's own mesh, shadows and hair occlusion intact while avoiding the
+// z-fighting / double-lighting of a separate transparent overlay mesh.
+import { Box3, Matrix4, Vector2, Vector3 } from "three";
 import { actorFaceRows } from "./pmx-face.js";
 import {
-  FACE_SEMANTICS, channelIndex, faceCells, isFacePreset, presetWeights, weightsFromArkit,
+  FACE_SEMANTICS, FACE_FADE_SECONDS,
+  blendWeights, channelIndex, createBlinkState, faceCells,
+  isFacePreset, presetWeights, stepBlink, weightsFromArkit, withBlink,
 } from "./fbx-face-weights.js";
 
-const ZERO = new Float32Array(FACE_SEMANTICS.length);
+const COUNT = FACE_SEMANTICS.length;
+const ZERO = new Float32Array(COUNT);
 
-const VERTEX_SHADER = `
-uniform mat4 uRestMatrix;
-uniform vec3 uHead;
-uniform vec2 uCenter;
-uniform float uHeight;
-uniform float uSpan;
-uniform float uLift;
+const VERTEX_PARS = `
+uniform mat4 uFaceRestMatrix;
+uniform vec3 uFaceHead;
+uniform vec2 uFaceCenter;
+uniform float uFaceHeight;
+uniform float uFaceSpan;
+uniform vec3 uFacePlaneLocal;
+uniform float uFaceEyeCover;
 varying vec2 vFaceUv;
-varying float vFront;
-#include <common>
-#include <skinning_pars_vertex>
-void main() {
-  // Rest-pose position in the normalized template frame: X right, Y up, Z front.
-  vec3 rest = (uRestMatrix * vec4(position, 1.0)).xyz;
-  float span = max(uSpan * uHeight, 1e-5);
+varying float vFaceFront;
+`;
+
+const VERTEX_FACE = `
+  vec3 faceRest = (uFaceRestMatrix * vec4(position, 1.0)).xyz;
+  float faceSpan = max(uFaceSpan * uFaceHeight, 1e-5);
   vFaceUv = vec2(
-    (rest.x - (uHead.x + uCenter.x * uHeight)) / span + 0.5,
-    (rest.y - (uHead.y + uCenter.y * uHeight)) / span + 0.5
+    (faceRest.x - (uFaceHead.x + uFaceCenter.x * uFaceHeight)) / faceSpan + 0.5,
+    (faceRest.y - (uFaceHead.y + uFaceCenter.y * uFaceHeight)) / faceSpan + 0.5
   );
-  // Only front-facing surface within the face window carries the decal; side
-  // and back faces would otherwise receive a mirrored projection.
-  vec3 restNormal = normalize(mat3(uRestMatrix) * normal);
-  vFront = restNormal.z - 0.35;
-  vec3 transformed = position + normalize(normal) * uLift;
-  #include <skinbase_vertex>
-  #include <skinning_vertex>
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(transformed, 1.0);
+  vec3 faceRestNormal = normalize((uFaceRestMatrix * vec4(normal, 0.0)).xyz);
+  vFaceFront = faceRestNormal.z - 0.35;
+  // Closed-eye covers replace the painted open eye with plain eyelid skin and
+  // reveal the fitted mesh's concave eye-socket normals (hard shading seams
+  // and ridges across the lid).  While the eye cover is active, flatten the
+  // normal towards the face plane inside the two eye-socket ellipses so the
+  // closed lid shades like smooth skin; the head bone still rotates/skins it.
+  vec2 facePx = vec2(vFaceUv.x * 512.0, (1.0 - vFaceUv.y) * 512.0);
+  float eyeL = length((facePx - vec2(128.0, 242.0)) / vec2(96.0, 82.0));
+  float eyeR = length((facePx - vec2(376.0, 242.0)) / vec2(96.0, 82.0));
+  float eyeRegion = 1.0 - smoothstep(0.82, 1.04, min(eyeL, eyeR));
+  float lidBlend = clamp(eyeRegion * uFaceEyeCover, 0.0, 1.0) * step(0.0, vFaceFront);
+  objectNormal = normalize(mix(objectNormal, uFacePlaneLocal, lidBlend));
+`;
+
+const FRAGMENT_PARS = `
+uniform sampler2D uFaceAtlas;
+uniform vec2 uFaceGrid;
+uniform float uFaceSkin;
+uniform float uFaceMask;
+uniform float uFaceEyeCover;
+float faceLidMask = 0.0;
+uniform float uFaceLayerCell[12];
+uniform float uFaceLayerWeight[12];
+varying vec2 vFaceUv;
+varying float vFaceFront;
+
+vec2 faceCellUv(vec2 uv, float cell) {
+  // Atlas row 0 is the top image row; face UV v runs from bottom (0) to top (1).
+  float col = mod(cell, uFaceGrid.x);
+  float row = floor(cell / uFaceGrid.x);
+  return vec2((col + uv.x) / uFaceGrid.x, 1.0 - (row + 1.0 - uv.y) / uFaceGrid.y);
+}
+
+vec3 faceSrgbToLinear(vec3 c) {
+  vec3 lo = c * 0.0773993808;
+  vec3 hi = pow(c * 0.9478672986 + vec3(0.0521327014), vec3(2.4));
+  return mix(lo, hi, step(vec3(0.04045), c));
 }
 `;
 
-const FRAGMENT_SHADER = `
-uniform sampler2D uAtlas;
-uniform vec2 uGrid;
-uniform float uSkinCell;
-uniform float uMaskCell;
-uniform float uLayerCell[12];
-uniform float uLayerWeight[12];
-varying vec2 vFaceUv;
-varying float vFront;
-
-vec2 cellUv(vec2 uv, float cell) {
-  // Atlas row 0 is the top image row; face UV v runs from bottom (0) to top (1).
-  float col = mod(cell, uGrid.x);
-  float row = floor(cell / uGrid.x);
-  return vec2((col + uv.x) / uGrid.x, 1.0 - (row + 1.0 - uv.y) / uGrid.y);
-}
-
-void main() {
-  if (vFront <= 0.0 || vFaceUv.x < 0.0 || vFaceUv.x > 1.0 || vFaceUv.y < 0.0 || vFaceUv.y > 1.0) discard;
-  vec2 uv = vFaceUv;
-  vec3 mask = texture2D(uAtlas, cellUv(uv, uMaskCell)).rgb;
-  float eyeLeft = max(uLayerWeight[3], uLayerWeight[5]);
-  float eyeRight = max(uLayerWeight[4], uLayerWeight[6]);
-  float mouth = max(max(uLayerWeight[7], uLayerWeight[8]), max(uLayerWeight[9], max(uLayerWeight[10], uLayerWeight[11])));
-  // Match make_face_expressions.py's QC compositor: tiny tracked noise must
-  // not fade the clean-skin patch in without any visible expression art.
-  float cover = max(mask.r * smoothstep(0.04, 0.38, eyeLeft),
-                max(mask.g * smoothstep(0.04, 0.38, eyeRight),
-                    mask.b * smoothstep(0.04, 0.38, mouth)));
-  vec3 clean = texture2D(uAtlas, cellUv(uv, uSkinCell)).rgb;
-  vec3 premul = clean * cover;
-  float alpha = cover;
-  for (int i = 0; i < 12; i++) {
-    float weight = clamp(uLayerWeight[i], 0.0, 1.0);
-    float cell = uLayerCell[i];
-    if (weight > 0.001 && cell >= 0.0) {
-      vec4 art = texture2D(uAtlas, cellUv(uv, cell));
-      float a = clamp(art.a * weight, 0.0, 1.0);
-      premul = art.rgb * a + premul * (1.0 - a);
-      alpha = a + alpha * (1.0 - a);
+const FRAGMENT_FACE = `
+  if (vFaceFront > 0.0 && vFaceUv.x >= 0.0 && vFaceUv.x <= 1.0 && vFaceUv.y >= 0.0 && vFaceUv.y <= 1.0) {
+    vec2 faceUv = vFaceUv;
+    vec4 mask = texture2D(uFaceAtlas, faceCellUv(faceUv, uFaceMask));
+    float eyeLeft = max(uFaceLayerWeight[3], uFaceLayerWeight[5]);
+    float eyeRight = max(uFaceLayerWeight[4], uFaceLayerWeight[6]);
+    float mouth = max(max(uFaceLayerWeight[7], uFaceLayerWeight[8]),
+                  max(uFaceLayerWeight[9], max(uFaceLayerWeight[10], uFaceLayerWeight[11])));
+    float brows = max(uFaceLayerWeight[1], uFaceLayerWeight[2]);
+    float cover = max(max(mask.r * smoothstep(0.04, 0.38, eyeLeft),
+                      mask.g * smoothstep(0.04, 0.38, eyeRight)),
+                  max(mask.b * smoothstep(0.04, 0.38, mouth),
+                      mask.a * smoothstep(0.04, 0.38, brows)));
+    vec3 premul = vec3(0.0);
+    float alpha = 0.0;
+    if (cover > 0.0001) {
+      vec3 cleanRaw = texture2D(uFaceAtlas, faceCellUv(faceUv, uFaceSkin)).rgb;
+      premul = faceSrgbToLinear(cleanRaw) * cover;
+      alpha = cover;
+    }
+    for (int i = 0; i < 12; i++) {
+      float weight = clamp(uFaceLayerWeight[i], 0.0, 1.0);
+      float cell = uFaceLayerCell[i];
+      if (weight > 0.001 && cell >= 0.0) {
+        vec4 art = texture2D(uFaceAtlas, faceCellUv(faceUv, cell));
+        float a = clamp(art.a * weight, 0.0, 1.0);
+        premul = faceSrgbToLinear(art.rgb) * a + premul * (1.0 - a);
+        alpha = a + alpha * (1.0 - a);
+      }
+    }
+    if (alpha > 0.002) {
+      // diffuseColor currently holds material tint * linear base map; keep the
+      // tint (HDR diffuse compensation) and swap only the map contribution.
+      vec3 baseMapLinear = diffuseColor.rgb / max(diffuse, vec3(1e-4));
+      diffuseColor.rgb = diffuse * (premul + baseMapLinear * (1.0 - alpha));
     }
   }
-  if (alpha < 0.002) discard;
-  gl_FragColor = vec4(premul, alpha);
-}
+  vec2 facePxLid = vec2(vFaceUv.x * 512.0, (1.0 - vFaceUv.y) * 512.0);
+  float lidL = length((facePxLid - vec2(128.0, 242.0)) / vec2(96.0, 82.0));
+  float lidR = length((facePxLid - vec2(376.0, 242.0)) / vec2(96.0, 82.0));
+  float lidRegion = 1.0 - smoothstep(0.82, 1.04, min(lidL, lidR));
+  faceLidMask = clamp(lidRegion * uFaceEyeCover, 0.0, 1.0) * step(0.0, vFaceFront);
 `;
 
 function boneHeadIndex(rig, rest) {
@@ -100,7 +132,31 @@ function boneHeadIndex(rig, rest) {
   return -1;
 }
 
-/** Attach a 2D expression overlay controller to one cloned FBX preview. */
+function patchMaterial(source, uniforms) {
+  const cloned = source.clone();
+  cloned.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, uniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace("#include <common>", `${VERTEX_PARS}\n#include <common>`)
+      .replace("#include <beginnormal_vertex>", `#include <beginnormal_vertex>\n${VERTEX_FACE}`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace("#include <common>", `${FRAGMENT_PARS}\n#include <common>`)
+      .replace("#include <map_fragment>", `#include <map_fragment>\n${FRAGMENT_FACE}`)
+      // The FBX carries a 4K normal map whose eye-socket relief and UV-seam
+      // tangents show through once the painted eye is replaced by plain skin.
+      // Inside the closing eyelid mask, drop the normal-map perturbation and
+      // keep the flattened geometric face normal computed in the vertex stage.
+      .replace("#include <normal_fragment_begin>", "#include <normal_fragment_begin>\nvec3 faceGeoNormal = normal;")
+      .replace("#include <normal_fragment_maps>", "#include <normal_fragment_maps>\nnormal = normalize(mix(normal, faceGeoNormal, faceLidMask));");
+  };
+  // All injected materials share one shader program; the per-material
+  // uniforms still live on each clone's materialProperties.
+  cloned.customProgramCacheKey = () => "fbx-face-overlay-v5";
+  cloned.needsUpdate = true;
+  return cloned;
+}
+
+/** Attach a 2D expression controller to one cloned FBX preview. */
 export function createFbxFacePreview(cloneRoot, asset) {
   const rig = asset.getRig?.(cloneRoot);
   const spec = asset.face;
@@ -114,68 +170,149 @@ export function createFbxFacePreview(cloneRoot, asset) {
   }
   const width = Math.max(1, Number(spec.columns) || 1);
   const height = Math.max(1, Number(spec.rows) || 1);
-  const head = new Vector3().fromArray(rest.bones[headIndex].worldPosition);
-  const bounds = rest.bounds;
-  const lookHeight = Math.max(1e-4, (bounds.max?.[1] ?? 1.62) - (bounds.min?.[1] ?? 0));
   const center = spec.projection.center ?? [0, 0];
   const cells = faceCells(spec);
-  // Bind-pose local -> template frame. Take it relative to the clone root so
-  // the projection stays independent of where the actor is placed or animated.
+  // Bind-pose local -> template frame.  bindMatrix is the mesh transform at
+  // bind time, i.e. the same frame the atlas reference was rendered in.  Do
+  // not derive it from the live clone root: retargeting rewrites that node
+  // every frame.  The mesh geometry is still in bind space, so the atlas
+  // projection has to be evaluated there as well.
   cloneRoot.updateMatrixWorld(true);
-  const restMatrix = new Matrix4().copy(cloneRoot.matrixWorld).invert().multiply(main.matrixWorld);
+  const restMatrix = main.bindMatrix
+    ? main.bindMatrix.clone()
+    : new Matrix4().copy(cloneRoot.matrixWorld).invert().multiply(main.matrixWorld);
+  // The head anchor must be the bind-pose bone position (inverse of the
+  // skeleton's inverse-bind matrix), not the skeleton node's rest transform:
+  // FBX exports can carry a slightly different node rest pose, which would
+  // shift the whole face projection by a couple of centimeters.
+  const skeleton = main.skeleton;
+  const skeletonBones = skeleton?.bones ?? [];
+  const skeletonIndex = rig?.bones?.[headIndex] ? skeletonBones.indexOf(rig.bones[headIndex]) : headIndex;
+  const boneInverse = skeletonIndex >= 0 ? skeleton?.boneInverses?.[skeletonIndex] : null;
+  const head = boneInverse
+    ? new Vector3().setFromMatrixPosition(new Matrix4().copy(boneInverse).invert())
+    : new Vector3().fromArray(rest.bones[headIndex].worldPosition);
+  // Look height is measured on the bind-pose mesh (raw geometry transformed
+  // by restMatrix), matching make_face_expressions.py's reference render.
+  let lookHeight = 0;
+  if (main.geometry.boundingBox === null) main.geometry.computeBoundingBox();
+  if (main.geometry.boundingBox) {
+    const box = new Box3().copy(main.geometry.boundingBox).applyMatrix4(restMatrix);
+    lookHeight = box.max.y - box.min.y;
+  }
+  if (!(lookHeight > 1e-4)) {
+    const bounds = rest.bounds;
+    lookHeight = Math.max(1e-4, (bounds?.max?.[1] ?? 1.62) - (bounds?.min?.[1] ?? 0));
+  }
+  const planeLocal = new Vector3(0, 0, 1).transformDirection(new Matrix4().copy(restMatrix).invert());
   const uniforms = {
-    uRestMatrix: { value: restMatrix },
-    uHead: { value: head },
-    uCenter: { value: new Vector2(Number(center[0]) || 0, Number(center[1]) || 0) },
-    uHeight: { value: lookHeight },
-    uSpan: { value: Math.max(0.01, Number(spec.projection.span) || 0.14) },
-    uLift: { value: 0.0012 },
-    uAtlas: { value: texture },
-    uGrid: { value: new Vector2(width, height) },
-    uSkinCell: { value: Number(spec.skin) },
-    uMaskCell: { value: Number(spec.mask) },
-    uLayerCell: { value: cells },
-    uLayerWeight: { value: new Float32Array(FACE_SEMANTICS.length) },
+    uFaceRestMatrix: { value: restMatrix },
+    uFacePlaneLocal: { value: planeLocal },
+    uFaceEyeCover: { value: 0 },
+    uFaceHead: { value: head },
+    uFaceCenter: { value: new Vector2(Number(center[0]) || 0, Number(center[1]) || 0) },
+    uFaceHeight: { value: lookHeight },
+    uFaceSpan: { value: Math.max(0.01, Number(spec.projection.span) || 0.14) },
+    uFaceAtlas: { value: texture },
+    uFaceGrid: { value: new Vector2(width, height) },
+    uFaceSkin: { value: Number(spec.skin) },
+    uFaceMask: { value: Number(spec.mask) },
+    uFaceLayerCell: { value: cells },
+    uFaceLayerWeight: { value: new Float32Array(COUNT) },
   };
-  const material = new ShaderMaterial({
-    uniforms,
-    vertexShader: VERTEX_SHADER,
-    fragmentShader: FRAGMENT_SHADER,
-    transparent: true,
-    depthTest: true,
-    depthWrite: false,
-    premultipliedAlpha: true,
-    toneMapped: false,
-  });
-  const overlay = new SkinnedMesh(main.geometry, material);
-  overlay.name = "FaceOverlay";
-  overlay.position.copy(main.position);
-  overlay.quaternion.copy(main.quaternion);
-  overlay.scale.copy(main.scale);
-  overlay.frustumCulled = false;
-  overlay.renderOrder = 1;
-  overlay.userData.faceOverlay = true;
-  overlay.visible = false;
-  overlay.bind(main.skeleton, main.bindMatrix);
-  main.parent.add(overlay);
-  overlay.updateMatrixWorld(true);
+
+  const originalMaterial = main.material;
+  const sourceMaterials = Array.isArray(originalMaterial) ? originalMaterial : [originalMaterial];
+  if (!sourceMaterials.length || sourceMaterials.some((material) => !material?.clone)) return null;
+  const injected = sourceMaterials.map((material) => patchMaterial(material, uniforms));
+  main.material = Array.isArray(originalMaterial) ? injected : injected[0];
 
   let disposed = false;
   let preset = "auto";
   let source = null;
   let lastFrame = -1;
-  const current = new Float32Array(FACE_SEMANTICS.length);
+  let started = false;
+  let lastAutoReady = false;
+  let fade = null;
+  const base = new Float32Array(COUNT);
+  const fadeTarget = new Float32Array(COUNT);
+  const tracked = new Float32Array(COUNT);
+  const current = new Float32Array(COUNT);
+  const scratch = new Float32Array(COUNT);
+  const blinkState = createBlinkState();
+  let blinkValue = 0;
 
-  function setWeights(weights) {
+  function sourceCount() {
+    return source?.frames ? source.frames.length / COUNT : 0;
+  }
+
+  function trackedAt(frame) {
+    tracked.fill(0);
+    const count = sourceCount();
+    if (!source?.ready || !(frame >= 0 && frame < count)) return false;
+    const offset = frame * COUNT;
+    for (let i = 0; i < COUNT; i++) tracked[i] = source.frames[offset + i];
+    return true;
+  }
+
+  function blinkEnabled() {
+    return preset !== "auto" || !!source?.ready;
+  }
+
+  function writeDisplay() {
+    const close = blinkEnabled() ? blinkValue : 0;
+    for (let i = 0; i < COUNT; i++) scratch[i] = base[i];
+    const out = withBlink(scratch, close);
     let active = false;
-    for (let i = 0; i < FACE_SEMANTICS.length; i++) {
-      const value = Number.isFinite(weights?.[i]) ? Math.max(0, Math.min(1, weights[i])) : 0;
+    for (let i = 0; i < COUNT; i++) {
+      const value = out[i];
       current[i] = value;
-      uniforms.uLayerWeight.value[i] = value;
+      uniforms.uFaceLayerWeight.value[i] = value;
       if (value > 0.001) active = true;
     }
-    overlay.visible = active;
+    const smooth = (t) => t * t * (3 - 2 * t);
+    const ramp = (v) => smooth(Math.max(0, Math.min(1, (v - 0.04) / 0.34)));
+    const eyeLeft = Math.max(out[3], out[5]);
+    const eyeRight = Math.max(out[4], out[6]);
+    uniforms.uFaceEyeCover.value = Math.max(ramp(eyeLeft), ramp(eyeRight));
     return active;
+  }
+
+  function sameWeights(a, b) {
+    for (let i = 0; i < COUNT; i++) if (Math.abs(a[i] - b[i]) > 1e-4) return false;
+    return true;
+  }
+
+  function startFade(to, immediate) {
+    if (immediate || !started) {
+      base.set(to);
+      started = true;
+      fade = null;
+    } else {
+      fade = { from: base.slice(), elapsed: 0 };
+    }
+    fadeTarget.set(to);
+  }
+
+  function advanceFade(dt) {
+    if (!fade) return false;
+    fade.elapsed += Math.max(0, Number.isFinite(dt) ? dt : 0);
+    const t = Math.min(1, fade.elapsed / FACE_FADE_SECONDS);
+    const mixed = blendWeights(fade.from, fadeTarget, t);
+    base.set(mixed);
+    if (t >= 1) fade = null;
+    return true;
+  }
+
+  function setWeightsImmediate(weights) {
+    for (let i = 0; i < COUNT; i++) {
+      const value = Number.isFinite(weights?.[i]) ? Math.max(0, Math.min(1, weights[i])) : 0;
+      base[i] = value;
+      fadeTarget[i] = value;
+    }
+    started = true;
+    fade = null;
+    return writeDisplay();
   }
 
   function setSource(payload, person, start, frameCount, scene) {
@@ -200,10 +337,10 @@ export function createFbxFacePreview(cloneRoot, asset) {
       if (active) break;
     }
     if (!active) return false;
-    const frames = new Float32Array(rows.values.length * FACE_SEMANTICS.length);
+    const frames = new Float32Array(rows.values.length * COUNT);
     rows.values.forEach((row, frame) => {
       if (!row) return;
-      frames.set(weightsFromArkit(index, row), frame * FACE_SEMANTICS.length);
+      frames.set(weightsFromArkit(index, row), frame * COUNT);
     });
     source.frames = frames;
     source.index = index;
@@ -214,35 +351,102 @@ export function createFbxFacePreview(cloneRoot, asset) {
   function apply(frame) {
     if (disposed) return false;
     lastFrame = Number.isFinite(frame) ? Math.floor(frame) : -1;
-    if (preset !== "auto") return setWeights(presetWeights(preset));
-    if (!source?.ready) return setWeights(ZERO);
-    const count = source.frames.length / FACE_SEMANTICS.length;
-    if (lastFrame < 0 || lastFrame >= count) return setWeights(ZERO);
-    const offset = lastFrame * FACE_SEMANTICS.length;
-    return setWeights(source.frames.subarray(offset, offset + FACE_SEMANTICS.length));
+    if (preset !== "auto") {
+      const target = presetWeights(preset);
+      if (!started) {
+        setWeightsImmediate(target);
+      } else if (!fade) {
+        base.set(target);
+        fadeTarget.set(target);
+      } else {
+        fadeTarget.set(target);
+      }
+      return writeDisplay();
+    }
+    const ready = trackedAt(lastFrame);
+    if (!started) {
+      setWeightsImmediate(tracked);
+    } else if (!fade) {
+      if (ready !== lastAutoReady) {
+        // Tracking appeared or disappeared: crossfade instead of popping.
+        startFade(tracked, false);
+      } else {
+        base.set(tracked);
+        fadeTarget.set(tracked);
+      }
+    } else {
+      fadeTarget.set(tracked);
+    }
+    lastAutoReady = ready;
+    return writeDisplay();
+  }
+
+  /** Advance the 0.4s crossfade and procedural blink by dt seconds. */
+  function tick(dt) {
+    if (disposed) return false;
+    const step = Math.max(0, Number.isFinite(dt) ? dt : 0);
+    const active = blinkEnabled();
+    const previousBlink = blinkValue;
+    const wasValue = blinkState.value;
+    blinkValue = stepBlink(blinkState, step, Math.random, active);
+    if (!active && wasValue === 0 && blinkValue === 0) blinkState.value = 0;
+    const faded = advanceFade(step);
+    if (!faded && blinkValue === previousBlink) return false;
+    writeDisplay();
+    return true;
   }
 
   function setPreset(name) {
     if (disposed) return false;
-    preset = isFacePreset(name) ? name : "auto";
+    const next = isFacePreset(name) ? name : "auto";
+    if (next === preset && started) {
+      if (lastFrame >= 0) apply(lastFrame);
+      else writeDisplay();
+      return true;
+    }
+    preset = next;
+    if (!started) {
+      setWeightsImmediate(next === "auto" ? ZERO : presetWeights(next));
+    } else if (next === "auto") {
+      const ready = trackedAt(lastFrame);
+      startFade(tracked, false);
+      lastAutoReady = ready;
+      writeDisplay();
+    } else {
+      startFade(presetWeights(next), false);
+      writeDisplay();
+    }
     if (lastFrame >= 0) apply(lastFrame);
-    else if (preset !== "auto") setWeights(presetWeights(preset));
     return true;
   }
 
   function reset() {
     if (disposed) return;
     lastFrame = -1;
-    setWeights(ZERO);
+    started = true;
+    fade = null;
+    base.fill(0);
+    fadeTarget.fill(0);
+    lastAutoReady = false;
+    blinkValue = 0;
+    blinkState.value = 0;
+    blinkState.phase = 0;
+    blinkState.t = 0;
+    blinkState.next = 1.4 + Math.random() * 2.0;
+    writeDisplay();
   }
 
   function dispose() {
     if (disposed) return;
     disposed = true;
     source = null;
-    setWeights(ZERO);
-    overlay.removeFromParent();
-    material.dispose();
+    fade = null;
+    for (let i = 0; i < COUNT; i++) {
+      current[i] = 0;
+      uniforms.uFaceLayerWeight.value[i] = 0;
+    }
+    main.material = originalMaterial;
+    for (const material of injected) material.dispose();
   }
 
   return {
@@ -250,14 +454,16 @@ export function createFbxFacePreview(cloneRoot, asset) {
     supportsPresets: true,
     setSource,
     apply,
+    tick,
     setPreset,
     reset,
     dispose,
     get preset() { return preset; },
     get ready() { return !disposed && !!source?.ready; },
+    get animating() { return !disposed; },
     get weights() { return current.slice(); },
     get mapped() {
-      const count = source?.frames ? source.frames.length / FACE_SEMANTICS.length : 0;
+      const count = source?.frames ? source.frames.length / COUNT : 0;
       return { layers: Array.from(cells).filter((cell) => cell >= 0).length, frames: count,
         eyes: 0, morphs: 0, overlay: true };
     },
