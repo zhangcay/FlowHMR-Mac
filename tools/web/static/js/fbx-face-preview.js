@@ -4,7 +4,7 @@
 // expression atlas into the diffuse map before lighting.  That keeps the
 // character's own mesh, shadows and hair occlusion intact while avoiding the
 // z-fighting / double-lighting of a separate transparent overlay mesh.
-import { Box3, Matrix4, Vector2, Vector3 } from "three";
+import { Box3, Matrix4, ShaderChunk, Vector2, Vector3 } from "three";
 import { actorFaceRows } from "./pmx-face.js";
 import {
   FACE_SEMANTICS, FACE_FADE_SECONDS,
@@ -22,7 +22,8 @@ uniform vec2 uFaceCenter;
 uniform float uFaceHeight;
 uniform float uFaceSpan;
 uniform vec3 uFacePlaneLocal;
-uniform float uFaceEyeCover;
+uniform float uFaceEyeCoverL;
+uniform float uFaceEyeCoverR;
 varying vec2 vFaceUv;
 varying float vFaceFront;
 `;
@@ -41,11 +42,25 @@ const VERTEX_FACE = `
   // and ridges across the lid).  While the eye cover is active, flatten the
   // normal towards the face plane inside the two eye-socket ellipses so the
   // closed lid shades like smooth skin; the head bone still rotates/skins it.
+  // Socket-rim slivers and inner eye shells can face slightly sideways or
+  // backwards (vFaceFront < 0); include them when they are still front-of-head
+  // faces (rest normal z > -0.3, i.e. vFaceFront > -0.65) so no un-covered
+  // strip of the old open-eye texture pokes through the clean lid.
   vec2 facePx = vec2(vFaceUv.x * 512.0, (1.0 - vFaceUv.y) * 512.0);
-  float eyeL = length((facePx - vec2(128.0, 242.0)) / vec2(96.0, 82.0));
-  float eyeR = length((facePx - vec2(376.0, 242.0)) / vec2(96.0, 82.0));
-  float eyeRegion = 1.0 - smoothstep(0.82, 1.04, min(eyeL, eyeR));
-  float lidBlend = clamp(eyeRegion * uFaceEyeCover, 0.0, 1.0) * step(0.0, vFaceFront);
+  float eyeL = length((facePx - vec2(121.0, 240.0)) / vec2(100.0, 86.0));
+  float eyeR = length((facePx - vec2(382.0, 240.0)) / vec2(100.0, 86.0));
+  float eyeRegionL = 1.0 - smoothstep(0.80, 1.04, eyeL);
+  float eyeRegionR = 1.0 - smoothstep(0.80, 1.04, eyeR);
+  float faceSide = smoothstep(-1.0, -0.7, vFaceFront);
+  // Screen-left eye uses uFaceEyeCoverR (character-right), screen-right uses L.
+  float lidCover = max(eyeRegionL * uFaceEyeCoverR, eyeRegionR * uFaceEyeCoverL);
+  // Flatten exactly the vertices the fragment stage actually covers
+  // (faceShow uses step(0.001, sideCover)): before, covered socket-fold faces
+  // with a sideways rest normal were only partially flattened, which drew a
+  // thin shading crease across the closed lid.
+  float sideCoverV = lidCover * (1.0 - step(0.0, vFaceFront)) * faceSide;
+  float lidBlend = clamp(lidCover, 0.0, 1.0)
+    * max(step(0.0, vFaceFront), step(0.001, sideCoverV));
   objectNormal = normalize(mix(objectNormal, uFacePlaneLocal, lidBlend));
 `;
 
@@ -54,7 +69,6 @@ uniform sampler2D uFaceAtlas;
 uniform vec2 uFaceGrid;
 uniform float uFaceSkin;
 uniform float uFaceMask;
-uniform float uFaceEyeCover;
 float faceLidMask = 0.0;
 uniform float uFaceLayerCell[12];
 uniform float uFaceLayerWeight[12];
@@ -76,18 +90,45 @@ vec3 faceSrgbToLinear(vec3 c) {
 `;
 
 const FRAGMENT_FACE = `
-  if (vFaceFront > 0.0 && vFaceUv.x >= 0.0 && vFaceUv.x <= 1.0 && vFaceUv.y >= 0.0 && vFaceUv.y <= 1.0) {
+  vec2 facePxLid = vec2(vFaceUv.x * 512.0, (1.0 - vFaceUv.y) * 512.0);
+  float lidL = length((facePxLid - vec2(121.0, 240.0)) / vec2(100.0, 86.0));
+  float lidR = length((facePxLid - vec2(382.0, 240.0)) / vec2(100.0, 86.0));
+  float lidRegionL = 1.0 - smoothstep(0.80, 1.04, lidL);
+  float lidRegionR = 1.0 - smoothstep(0.80, 1.04, lidR);
+  float faceSide = smoothstep(-1.0, -0.7, vFaceFront);
+  float eyeLeft = max(uFaceLayerWeight[3], uFaceLayerWeight[5]);
+  float eyeRight = max(uFaceLayerWeight[4], uFaceLayerWeight[6]);
+  float eyeLeftRamp = smoothstep(0.15, 0.50, eyeLeft);
+  float eyeRightRamp = smoothstep(0.15, 0.50, eyeRight);
+  // Per-eye elliptical fallback cover: the texture-derived mask only knows
+  // pixels visible from the front, while the fused FBX has overlapping
+  // socket shells whose slivers project just outside it.  The ellipse covers
+  // the whole socket so those shells get clean lid skin too (wink only covers
+  // the eye that actually has a blink/happy weight).
+  float lidCover = max(lidRegionL * eyeRightRamp, lidRegionR * eyeLeftRamp);
+  // Front-facing skin keeps the tight, feathered texture mask (no visible
+  // oval patch); only sideways/back-facing socket slivers need the ellipse
+  // fallback so no strip of the old open-eye texture pokes through.
+  float frontFace = step(0.0, vFaceFront);
+  float sideCover = lidCover * (1.0 - frontFace) * faceSide;
+  float faceShow = max(frontFace, step(0.001, sideCover));
+  // Flattening follows the actual feathered eye mask (not the whole ellipse)
+  // so shading changes inside the same soft patch as the clean skin, without
+  // an extra oval tone boundary around the socket.
+  faceLidMask = 0.0;
+  if (faceShow > 0.5 && vFaceUv.x >= 0.0 && vFaceUv.x <= 1.0 && vFaceUv.y >= 0.0 && vFaceUv.y <= 1.0) {
     vec2 faceUv = vFaceUv;
     vec4 mask = texture2D(uFaceAtlas, faceCellUv(faceUv, uFaceMask));
-    float eyeLeft = max(uFaceLayerWeight[3], uFaceLayerWeight[5]);
-    float eyeRight = max(uFaceLayerWeight[4], uFaceLayerWeight[6]);
     float mouth = max(max(uFaceLayerWeight[7], uFaceLayerWeight[8]),
                   max(uFaceLayerWeight[9], max(uFaceLayerWeight[10], uFaceLayerWeight[11])));
     float brows = max(uFaceLayerWeight[1], uFaceLayerWeight[2]);
-    float cover = max(max(mask.r * smoothstep(0.04, 0.38, eyeLeft),
-                      mask.g * smoothstep(0.04, 0.38, eyeRight)),
+    float cover = max(max(mask.r * eyeLeftRamp,
+                      mask.g * eyeRightRamp),
                   max(mask.b * smoothstep(0.04, 0.38, mouth),
                       mask.a * smoothstep(0.04, 0.38, brows)));
+    float maskEye = max(mask.r * eyeLeftRamp, mask.g * eyeRightRamp);
+    cover = max(cover, sideCover);
+    faceLidMask = max(maskEye, sideCover);
     vec3 premul = vec3(0.0);
     float alpha = 0.0;
     if (cover > 0.0001) {
@@ -97,6 +138,9 @@ const FRAGMENT_FACE = `
     }
     for (int i = 0; i < 12; i++) {
       float weight = clamp(uFaceLayerWeight[i], 0.0, 1.0);
+      // Closed-eye layers snap like a lid instead of fading in at 45% alpha
+      // over the clean lid (which looks like a see-through hollow socket).
+      if (i == 3 || i == 4 || i == 5 || i == 6) weight = smoothstep(0.15, 0.50, weight);
       float cell = uFaceLayerCell[i];
       if (weight > 0.001 && cell >= 0.0) {
         vec4 art = texture2D(uFaceAtlas, faceCellUv(faceUv, cell));
@@ -112,12 +156,22 @@ const FRAGMENT_FACE = `
       diffuseColor.rgb = diffuse * (premul + baseMapLinear * (1.0 - alpha));
     }
   }
-  vec2 facePxLid = vec2(vFaceUv.x * 512.0, (1.0 - vFaceUv.y) * 512.0);
-  float lidL = length((facePxLid - vec2(128.0, 242.0)) / vec2(96.0, 82.0));
-  float lidR = length((facePxLid - vec2(376.0, 242.0)) / vec2(96.0, 82.0));
-  float lidRegion = 1.0 - smoothstep(0.82, 1.04, min(lidL, lidR));
-  faceLidMask = clamp(lidRegion * uFaceEyeCover, 0.0, 1.0) * step(0.0, vFaceFront);
 `;
+
+// The fused FBX has a concave eye socket with a raised rim; the sun's shadow
+// map (normalBias 0.02) self-shadows the socket interior into a visible oval
+// ring once the painted open eye is replaced with plain eyelid skin.  Fade the
+// directional shadow inside the closed-lid mask (bangs/face contact shadows
+// elsewhere stay untouched).
+const LIGHTS_FRAGMENT_FACE = (() => {
+  const needle = "getShadow( directionalShadowMap[ i ]";
+  const at = ShaderChunk.lights_fragment_begin.indexOf(needle);
+  if (at < 0) return ShaderChunk.lights_fragment_begin;
+  return ShaderChunk.lights_fragment_begin.replace(
+    needle,
+    `( 1.0 - faceLidMask * 0.95 ) * ${needle}`,
+  );
+})();
 
 function boneHeadIndex(rig, rest) {
   const bones = rig?.bones ?? [];
@@ -142,6 +196,7 @@ function patchMaterial(source, uniforms) {
     shader.fragmentShader = shader.fragmentShader
       .replace("#include <common>", `${FRAGMENT_PARS}\n#include <common>`)
       .replace("#include <map_fragment>", `#include <map_fragment>\n${FRAGMENT_FACE}`)
+      .replace("#include <lights_fragment_begin>", LIGHTS_FRAGMENT_FACE)
       // The FBX carries a 4K normal map whose eye-socket relief and UV-seam
       // tangents show through once the painted eye is replaced by plain skin.
       // Inside the closing eyelid mask, drop the normal-map perturbation and
@@ -151,7 +206,7 @@ function patchMaterial(source, uniforms) {
   };
   // All injected materials share one shader program; the per-material
   // uniforms still live on each clone's materialProperties.
-  cloned.customProgramCacheKey = () => "fbx-face-overlay-v5";
+  cloned.customProgramCacheKey = () => "fbx-face-overlay-v14";
   cloned.needsUpdate = true;
   return cloned;
 }
@@ -208,7 +263,8 @@ export function createFbxFacePreview(cloneRoot, asset) {
   const uniforms = {
     uFaceRestMatrix: { value: restMatrix },
     uFacePlaneLocal: { value: planeLocal },
-    uFaceEyeCover: { value: 0 },
+    uFaceEyeCoverL: { value: 0 },
+    uFaceEyeCoverR: { value: 0 },
     uFaceHead: { value: head },
     uFaceCenter: { value: new Vector2(Number(center[0]) || 0, Number(center[1]) || 0) },
     uFaceHeight: { value: lookHeight },
@@ -271,10 +327,11 @@ export function createFbxFacePreview(cloneRoot, asset) {
       if (value > 0.001) active = true;
     }
     const smooth = (t) => t * t * (3 - 2 * t);
-    const ramp = (v) => smooth(Math.max(0, Math.min(1, (v - 0.04) / 0.34)));
+    const ramp = (v) => smooth(Math.max(0, Math.min(1, (v - 0.15) / 0.35)));
     const eyeLeft = Math.max(out[3], out[5]);
     const eyeRight = Math.max(out[4], out[6]);
-    uniforms.uFaceEyeCover.value = Math.max(ramp(eyeLeft), ramp(eyeRight));
+    uniforms.uFaceEyeCoverL.value = ramp(eyeLeft);
+    uniforms.uFaceEyeCoverR.value = ramp(eyeRight);
     return active;
   }
 

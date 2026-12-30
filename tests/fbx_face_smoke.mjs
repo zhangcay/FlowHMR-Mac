@@ -18,9 +18,9 @@ assert.ok(at(happy, "happyEyeLeft") === 1 && at(happy, "happyEyeRight") === 1);
 assert.ok(at(happy, "mouthSmile") > 0.5 && at(happy, "blush") > 0);
 // Presets are multi-key combinations: mouth + eye + brow (+ blush).
 for (const [name, required] of [
-  ["smile", ["mouthSmile", "happyEyeLeft", "happyEyeRight", "browUp", "blush"]],
+  ["smile", ["mouthSmile", "browUp", "blush"]],
   ["happy", ["mouthSmile", "happyEyeLeft", "happyEyeRight", "browUp", "blush"]],
-  ["wink", ["blinkLeft", "mouthSmile", "happyEyeRight", "browUp"]],
+  ["wink", ["blinkLeft", "mouthSmile", "browUp"]],
   ["surprised", ["mouthOpen", "browUp"]],
   ["sad", ["mouthFrown", "browUp"]],
   ["angry", ["browDown", "mouthFrown"]],

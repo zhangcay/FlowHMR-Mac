@@ -35,8 +35,10 @@ const PRESET_DEFS = {
   auto: {},
   neutral: {},
   smile: {
-    mouthSmile: 0.78, happyEyeLeft: 0.65, happyEyeRight: 0.65,
-    browUp: 0.3, blush: 0.35,
+    // Eyes stay open: the atlas only has closed-eye art (happy arcs), and a
+    // half-transparent closed lash over the cleaned lid reads as a hollow
+    // socket, so gentle smiles keep the original open eyes.
+    mouthSmile: 0.78, browUp: 0.3, blush: 0.35,
   },
   happy: {
     mouthSmile: 0.9, happyEyeLeft: 1, happyEyeRight: 1,
@@ -44,7 +46,8 @@ const PRESET_DEFS = {
   },
   blink: { blinkLeft: 1, blinkRight: 1 },
   wink: {
-    blinkLeft: 1, mouthSmile: 0.55, happyEyeRight: 0.45,
+    // One eye fully closed, the other stays open (true wink).
+    blinkLeft: 1, mouthSmile: 0.55,
     browUp: 0.2, blush: 0.3,
   },
   surprised: { mouthOpen: 0.85, browUp: 0.9, blush: 0.15 },
@@ -52,7 +55,7 @@ const PRESET_DEFS = {
   angry: { browDown: 0.95, mouthFrown: 0.75, blush: 0.25 },
   pout: { mouthPucker: 0.9, mouthFrown: 0.2, browUp: 0.3, blush: 0.45 },
   grin: {
-    mouthWide: 0.95, happyEyeLeft: 0.95, happyEyeRight: 0.95,
+    mouthWide: 0.95, happyEyeLeft: 1, happyEyeRight: 1,
     browUp: 0.25, blush: 0.6,
   },
 };
